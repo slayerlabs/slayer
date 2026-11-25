@@ -28,6 +28,7 @@ Usage:
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -173,7 +174,8 @@ def post_json(url: str, key: str, body: dict) -> dict:
                 raise FatalApiError(f"HTTP {e.code} z {url}: {e.read()[:300]!r}") from e
             if attempt == 3 or e.code < 500:
                 raise
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException,
+                json.JSONDecodeError):  # m.in. IncompleteRead: zerwana odpowiedź
             if attempt == 3:
                 raise
         time.sleep(2 * (attempt + 1))

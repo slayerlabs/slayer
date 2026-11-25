@@ -41,6 +41,7 @@ Usage:
 """
 
 import argparse
+import http.client
 import json
 import os
 import random
@@ -49,7 +50,7 @@ import sys
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from judge_calibration import (
     MAX_PARALLEL,
@@ -119,6 +120,10 @@ class GenUnit:
     state: str
     prefix: str = PREFIX
     source: str = "konstytucja-rp (pl.wikisource, ELI-checked)"
+    round: int = 1
+    attempt: int = 1  # 2 = ponowna próba jednostki odrzuconej w pierwszym podejściu
+    previous: tuple[str, ...] = ()  # runda 2: pytanie z rundy 1 ("Pytanie: … / Poprawna odpowiedź: …")
+    prev_keys: tuple[str, ...] = ()  # runda 2: mcq_key pytania z rundy 1 (Jaccard)
 
 
 # ---------- jednostki ----------
@@ -140,10 +145,30 @@ def _base(article: str) -> str:
     return re.match(r"\d+[a-z]?", article).group()
 
 
+# Ustawy cytowane w kluczach pełną nazwą (często z szumem OCR: "Prawo o.prokuraturze").
+ACT_ALIASES = {
+    "pr. upadł.": r"Prawo\W+upadłościow",
+    "u.k.r.s.": r"Krajowym\W+Rejestrze\W+Sądowym",
+    "pr. not.": r"Prawo\W+o\W*notariacie",
+    "pr. adw.": r"Prawo\W+o\W*adwokaturze",
+    "u.r.p.": r"radcach\W+prawnych",
+    "pr. prok.": r"Prawo\W+o\W*prokuraturze",
+    "o.p.": r"Ordynacj\w*\W+podatkow",
+    "u.k.w.h.": r"księgach\W+wieczystych",
+    "u.k.s.": r"o\W+komornikach\W+sądowych",
+    "u.k.s.c.": r"kosztach\W+sądowych\W+w\W+sprawach\W+cywilnych",
+    "p.p.m.": r"praw\w*\W+prywatn\w*\W+międzynarodow",
+}
+
+
 def excluded_code_articles(bench_rows: list[dict], year: int, act: str) -> set[str]:
     """Numery bazowe artykułów `act` cytowanych w benchmarkach z danego roku (nadmiarowo:
-    cały wpis legal_basis z tym aktem, wszystkie `art. N` w nim)."""
-    act_re = re.compile(r"(?<![\w.])" + re.escape(act) + r"(?![a-z])")
+    cały wpis legal_basis z tym aktem, wszystkie `art. N` w nim). Skrót bez rozróżniania
+    wielkości liter (OCR: "K.k.s.", "p.p.S.a.") albo pełna nazwa z ACT_ALIASES."""
+    pat = r"(?<![\w.])" + re.escape(act) + r"(?![a-z])"
+    if act in ACT_ALIASES:
+        pat += "|" + ACT_ALIASES[act]
+    act_re = re.compile(pat, re.I)
     out = set()
     for r in bench_rows:
         lb = r.get("legal_basis") or ""
@@ -229,23 +254,67 @@ def mcq_text(question: str, options: list[str] | tuple[str, ...]) -> str:
     return question + " " + " ".join(options)
 
 
+def mcq_key(question: str, options: list[str] | tuple[str, ...]) -> str:
+    """Tekst MCQ niezależny od kolejności opcji (porównanie rundy 2 z rundą 1)."""
+    return mcq_text(question, sorted(_norm(o) for o in options))
+
+
 # ---------- teacher + filtry ----------
 
+ROUND2_NOTE = ("PYTANIE JUŻ UŁOŻONE do tego przepisu:\n{previous}\n\n"
+               "Ułóż pytanie sprawdzające INNĄ wiedzę: o inny element przepisu docelowego (inną "
+               "przesłankę, termin, podmiot, skutek, wyjątek albo punkt wyliczenia). Pytanie, na "
+               "które poprawna odpowiedź jest parafrazą poprawnej odpowiedzi powyżej, albo które "
+               "pyta o to samo od drugiej strony, jest BŁĘDNE. Kto zna odpowiedź na pytanie "
+               "powyżej, nie powinien przez to znać odpowiedzi na Twoje.\n\n")
+SAME_FACT_SYS = ("Jesteś recenzentem testów na egzaminy prawnicze. Sprawdzasz, czy dwa pytania nie "
+                 "sprawdzają tej samej wiedzy.")
+
+
+def same_fact_prompt(previous: str, item: Item) -> str:
+    return (f"Pytanie 1:\n{previous}\n\nPytanie 2:\n{item.question}\n"
+            f"Poprawna odpowiedź: {item.options[item.answer]}\n\n"
+            "Czy oba pytania sprawdzają tę samą wiedzę (ten sam element przepisu), tak że kto zna "
+            "odpowiedź na jedno, zna przez to odpowiedź na drugie? Odpowiedz TAK albo NIE.")
+
+
+class SameFactJudge:
+    """Qwen bez rozumowania: 'TAK' = pytanie rundy 2 sprawdza to samo co pytanie rundy 1."""
+
+    def __init__(self, key: str, model: str = "qwen/qwen3.5-27b") -> None:
+        self.key, self.model = key, model
+
+    def ask(self, previous: str, item: Item) -> str | None:
+        body = {"model": self.model, "temperature": 0, "max_tokens": 16,
+                "reasoning": {"enabled": False},
+                "messages": [{"role": "system", "content": SAME_FACT_SYS},
+                             {"role": "user", "content": same_fact_prompt(previous, item)}]}
+        msg = post_json(f"{OPENROUTER}/chat/completions", self.key, body)["choices"][0]["message"]
+        return parse_value(msg.get("content") or "", "verify", "")
+
+
 def teacher_prompt(unit: GenUnit) -> str:
+    note = ROUND2_NOTE.format(previous="\n".join(unit.previous)) if unit.previous else ""
     return (f"Przykłady stylu (z innych aktów):\n{STYLE_EXAMPLES}\n\n"
             f"CAŁY ARTYKUŁ (kontekst):\n{unit.article_text}\n\n"
-            f"PRZEPIS DOCELOWY ({unit.cite}):\n{unit.text}\n\n"
-            + TEACHER_RULES.format(prefix=unit.prefix, length_rank=length_rank(unit.index)))
+            f"PRZEPIS DOCELOWY ({unit.cite}):\n{unit.text}\n\n" + note
+            + TEACHER_RULES.format(prefix=unit.prefix,
+                                   length_rank=length_rank(unit.index, unit.round - 1)))
 
 
 LENGTH_RANKS = ("najkrótszą", "środkową pod względem długości — jeden dystraktor wyraźnie od niej "
                 "dłuższy, drugi wyraźnie krótszy", "najdłuższą")
 
 
-def length_rank(index: int) -> str:
+def length_rank(index: int, shift: int = 0) -> str:
     """Docelowa długość poprawnej: po 1/3 jednostek; (index // 3) nie koreluje z pozycją
-    litery (index % 3)."""
-    return LENGTH_RANKS[(index // 3) % 3]
+    litery (index % 3). `shift` (runda 2) daje inną długość niż w rundzie 1."""
+    return LENGTH_RANKS[(index // 3 + shift) % 3]
+
+
+def answer_slot(unit: GenUnit) -> int:
+    """Pozycja poprawnej; w rundzie 2 przesunięta względem rundy 1."""
+    return (unit.index + unit.round - 1) % 3
 
 
 def ask_teacher(unit: GenUnit, cfg: Config) -> str:
@@ -285,6 +354,17 @@ def format_problem(q: dict | None) -> str | None:
     if BANNED.search(stem + " " + " ".join(opts)):
         return "format: zakazana opcja"
     return None
+
+
+STEM_PREFIX = re.compile(r"^\s*Zgodnie z [^,]{3,90},")
+
+
+def fix_prefix(question: str, prefix: str) -> str:
+    """Wymusza dokładny prefiks aktu: teacher bywa literuje go błędnie (k.p.c.: „postępowania
+    cywilowego” w ~14% pytań)."""
+    if question.startswith(prefix):
+        return question
+    return STEM_PREFIX.sub(lambda _: prefix, question, count=1)
 
 
 def _squash(text: str) -> str:
@@ -354,6 +434,7 @@ class Pipeline:
     basal: BasalJudge
     qwen: ChatJudge
     distractor: DistractorJudge | None = None
+    same_fact: SameFactJudge | None = None
 
     def process(self, unit: GenUnit) -> dict:
         raw = ask_teacher(unit, self.cfg)
@@ -362,14 +443,27 @@ class Pipeline:
         problem = format_problem(q)
         if problem:
             return {**base, "rejected": problem}
+        q["pytanie"] = fix_prefix(q["pytanie"].strip(), unit.prefix)
         if not quote_ok(q, unit):
             return {**base, "rejected": "quote: cytat nie występuje w przepisie", "candidate": q}
-        opts, ans = place_answer(q, unit.index % 3)
+        opts, ans = place_answer(q, answer_slot(unit))
         sim = self.bench.max_jaccard(mcq_text(q["pytanie"], opts))
         if sim >= self.cfg.jaccard:
             return {**base, "rejected": f"bench: Jaccard {sim:.2f}", "candidate": q}
+        if unit.prev_keys:
+            prev = SimilarityIndex(list(unit.prev_keys)).max_jaccard(mcq_key(q["pytanie"], opts))
+            if prev >= self.cfg.jaccard:
+                return {**base, "rejected": f"round2: podobne do rundy 1 (Jaccard {prev:.2f})",
+                        "candidate": q}
         item = Item(id=unit.id, source="gen", year=0, question=q["pytanie"].strip(),
                     options=tuple(opts), answer=ans, context=unit.article_text)
+        if unit.previous and self.same_fact is not None:
+            same = self.same_fact.ask(unit.previous[0], item)
+            if same is None:
+                same = self.same_fact.ask(unit.previous[0], item)
+            if same != "NIE":
+                why = "ta sama wiedza co runda 1" if same == "TAK" else "brak odpowiedzi"
+                return {**base, "rejected": f"round2: {why}", "candidate": q, "same_fact": same}
         return self._judge(unit, item, q, {**base, "bench_jaccard": round(sim, 3)})
 
     def _judge(self, unit: GenUnit, item: Item, q: dict, base: dict) -> dict:
@@ -383,6 +477,8 @@ class Pipeline:
             return {**base, "rejected": "qwen: odrzucił klucz", "candidate": q, **checks}
         if self.distractor is not None:
             d = self.distractor.ask(item)
+            if d is None:  # pusta odpowiedź jest losowa (~6%, niezależna od długości) -> 1 ponowienie
+                d = self.distractor.ask(item)
             checks["distractor"] = d
             if d != "NIE":
                 why = "druga prawdziwa opcja" if d == "TAK" else "brak odpowiedzi"
@@ -400,7 +496,8 @@ def accepted_record(unit: GenUnit, item: Item, q: dict, checks: dict) -> dict:
             "answer": "ABC"[item.answer], "answer_idx": item.answer,
             "legal_basis": unit.cite, "quote": q["cytat"].strip(), "eli": unit.eli,
             "legal_state": unit.state, "source": unit.source,
-            "generator": {"script": "bench/gen_legal_mcq.py", "teacher": teacher,
+            "generator": {"script": "bench/gen_legal_mcq.py", "teacher": teacher, "round": unit.round,
+                          "attempt": unit.attempt,
                           "solver": "basal-2.0-max", "verifier": "qwen/qwen3.5-27b",
                           "distractor_check": "distractor" in checks},
             "checks": checks}
@@ -434,6 +531,10 @@ def run(pipe: Pipeline, units: list[GenUnit], out_dir: str) -> None:
         except FatalApiError:
             stop.set()
             raise
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            # Błąd jednej jednostki nie zabija biegu; brak zapisu = wznowienie spróbuje ponownie.
+            print(f"BŁĄD {unit.id}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            return
         with lock:
             f = files["rejected" if "rejected" in rec else "accepted"]
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -536,6 +637,36 @@ def select_units(path: str, bench_rows: list[dict], year: int) -> tuple[list[Gen
     return load_code_units(path, excl), excl
 
 
+def round2_units(units: list[GenUnit], round1_dir: str, min_chars: int) -> list[GenUnit]:
+    """Runda 2: jednostki z co najmniej `min_chars` znaków przepisu, id `<id>#2`, z pytaniem
+    z rundy 1 (zaakceptowanym, a gdy go nie ma — odrzuconym kandydatem) jako `previous`."""
+    prev: dict[str, tuple[str, list[str], int]] = {}
+    for r in _read_jsonl(os.path.join(round1_dir, "rejected.jsonl")):
+        c = r.get("candidate") or {}
+        if format_problem(c or None) is None:
+            prev[r["id"]] = (c["pytanie"], c["opcje"], c["poprawna"])
+        elif "question" in r:  # dup / length: pełny rekord
+            prev[r["id"]] = (r["question"], r["options"], r["answer_idx"])
+    for r in _read_jsonl(os.path.join(round1_dir, "accepted.jsonl")):
+        prev[r["id"]] = (r["question"], r["options"], r["answer_idx"])
+
+    def with_prev(u: GenUnit) -> GenUnit:
+        if u.id not in prev:
+            return replace(u, id=f"{u.id}#2", round=2)
+        q, opts, ans = prev[u.id]
+        return replace(u, id=f"{u.id}#2", round=2, prev_keys=(mcq_key(q, opts),),
+                       previous=(f"{q}\nPoprawna odpowiedź: {opts[ans]}",))
+
+    return [with_prev(u) for u in units if len(u.text) >= min_chars]
+
+
+def retry_units(units: list[GenUnit], first_dir: str) -> list[GenUnit]:
+    """Ponowna próba: jednostki z `first_dir`/rejected bez pytania w accepted, id `<id>#b`."""
+    acc = {r["id"] for r in _read_jsonl(os.path.join(first_dir, "accepted.jsonl"))}
+    rej = {r["id"] for r in _read_jsonl(os.path.join(first_dir, "rejected.jsonl"))} - acc
+    return [replace(u, id=f"{u.id}#b", attempt=2) for u in units if u.id in rej]
+
+
 def _code_articles(path: str) -> list[str]:
     with open(path, encoding="utf-8") as f:
         return [json.loads(line)["article"] for line in f if line.strip()]
@@ -556,19 +687,33 @@ def _args() -> argparse.Namespace:
                     help="maks. udział pytań z najdłuższą poprawną opcją (rebalans)")
     ap.add_argument("--no-distractor-check", action="store_true",
                     help="pomiń filtr dystraktorów (Qwen z rozumowaniem, ~3x koszt generacji)")
+    ap.add_argument("--round1", help="runda 2: katalog wyjścia rundy 1 dla tych samych jednostek")
+    ap.add_argument("--retry-of", help="ponowna próba jednostek odrzuconych w tym katalogu")
+    ap.add_argument("--min-chars", type=int, default=200,
+                    help="runda 2: minimalna długość przepisu docelowego")
     ap.add_argument("--env-file")
     return ap.parse_args()
+
+
+def run_units(a: argparse.Namespace, bench_rows: list[dict]) -> tuple[list[GenUnit], set]:
+    """Jednostki przebiegu: wybór + runda 2 / ponowna próba + limit / próbka."""
+    units, excl = select_units(a.units, bench_rows, a.exclude_year)
+    if a.round1:
+        units = round2_units(units, a.round1, a.min_chars)
+    if a.retry_of:
+        units = retry_units(units, a.retry_of)
+    units = units[: a.limit] if a.limit else units
+    if a.sample:
+        units = sorted(random.Random(2026).sample(units, min(a.sample, len(units))),
+                       key=lambda u: u.index)
+    return units, excl
 
 
 def main() -> None:
     a = _args()
     load_env_file(a.env_file)
     bench_rows = _read_benches(a.bench)
-    units, excl = select_units(a.units, bench_rows, a.exclude_year)
-    units = units[: a.limit] if a.limit else units
-    if a.sample:
-        units = sorted(random.Random(2026).sample(units, min(a.sample, len(units))),
-                       key=lambda u: u.index)
+    units, excl = run_units(a, bench_rows)
     print(f"wykluczone artykuły ({a.exclude_year}): {sorted(excl)}; jednostek: {len(units)}")
     os.makedirs(a.out, exist_ok=True)
     pipe = Pipeline(Config(a.conf, a.jaccard, a.teacher),
@@ -577,7 +722,8 @@ def main() -> None:
                     ChatJudge(OPENROUTER, os.environ["OPENROUTER_API_KEY"], "qwen/qwen3.5-27b",
                               {"reasoning": {"enabled": False}}),
                     None if a.no_distractor_check
-                    else DistractorJudge(os.environ["OPENROUTER_API_KEY"]))
+                    else DistractorJudge(os.environ["OPENROUTER_API_KEY"]),
+                    SameFactJudge(os.environ["OPENROUTER_API_KEY"]) if a.round1 else None)
     try:
         run(pipe, units, a.out)
     except FatalApiError as e:

@@ -94,10 +94,55 @@ def test_build_keeps_current_version_and_reports_coverage(monkeypatch: object = 
     assert len({u["id"] for u in units}) == len(units)
 
 
+def test_letter_superscript_article_is_its_own_unit() -> None:
+    lines = b.body_lines("     Art. 1. Pierwszy przepis.\n     Art. 598[11]. Policja usunie te osoby.\n"
+                         "     Art. 598[11a]. § 1. Sąd może postanowić o przeszukaniu.\n")
+    units = [u for n, ls in b.articles(lines) for u in b.units_for_article(n, ls, META)]
+    cites = {u["cite"]: u["text"] for u in units}
+    assert cites["art. 598¹¹ k.c."] == "Policja usunie te osoby."
+    assert cites["art. 598¹¹ᵃ § 1 k.c."] == "Sąd może postanowić o przeszukaniu."
+    assert "art_598¹¹ᵃ_1_k_c" in {u["id"] for u in units}
+
+
+def test_resolve_flat_superscripts_by_sequence() -> None:
+    assert b.resolve_flat(["575", "576", "5761", "5762", "577"]) == ["575", "576", "576¹", "576²", "577"]
+    assert b.resolve_flat(["36", "361", "368", "369", "37"]) == ["36", "36¹", "368", "369", "37"]
+    assert b.resolve_flat(["35", "36", "361", "362", "363", "364", "365", "366", "367", "368", "369", "37"]) \
+        == ["35", "36", "36¹", "36²", "36³", "36⁴", "36⁵", "36⁶", "36⁷", "36⁸", "36⁹", "37"]
+    assert b.resolve_flat(["1", "2", "21", "22", "3"]) == ["1", "2", "2¹", "2²", "3"]
+    assert b.resolve_flat(["9", "10", "11", "12"]) == ["9", "10", "11", "12"]
+    assert b.resolve_flat(["449", "449[1]", "449[2]", "4493"]) == ["449", "449¹", "449²", "449³"]
+
+
+def test_flattened_paragraph_superscript_in_article() -> None:
+    lines = ["§ 1. Pierwszy przepis artykułu.", "§ 2. Drugi przepis artykułu.",
+             "§ 21. Wstawiony przepis artykułu.", "§ 3. Trzeci przepis artykułu."]
+    cites = [u["cite"] for u in b.units_for_article("4", lines, META)]
+    assert cites == ["art. 4 § 1 k.c.", "art. 4 § 2 k.c.", "art. 4 § 2¹ k.c.", "art. 4 § 3 k.c."]
+
+
 def test_leak_guard_skips_unit_with_footnote_text() -> None:
     lines = ["§ 1. Treść właściwa.", "§ 2. Coś (Dz. Urz. UE L 218 z 14.08.2013, str. 8)."]
     cites = [u["cite"] for u in b.units_for_article("7", lines, META)]
     assert cites == ["art. 7 § 1 k.c."]
+
+
+def test_statute_numbered_subsections_are_units() -> None:
+    lines = b.body_lines("     Art. 1. Pierwszy przepis.\n"
+                         "     Art. 2. 1. Postępowanie należy prowadzić tak, aby wierzyciele\n"
+                         "2. zostali zaspokojeni.\n"
+                         "         1a. (uchylony)\n"
+                         "    2. Wobec osób fizycznych prowadzi się je też tak, by umorzyć długi.\n"
+                         "     Art. 3. Treść bez ustępów obejmująca rok\n"
+                         "2005. i dalej.\n")
+    cites = {u["cite"]: u for u in (u for n, ls in b.articles(lines)
+                                    for u in b.units_for_article(n, ls, META))}
+    assert cites["art. 2 ust. 1 k.c."]["text"] == \
+        "Postępowanie należy prowadzić tak, aby wierzyciele 2. zostali zaspokojeni."
+    assert cites["art. 2 ust. 2 k.c."]["para"] == "2"
+    assert "art. 2 ust. 1a k.c." not in cites
+    assert cites["art. 3 k.c."]["text"] == "Treść bez ustępów obejmująca rok 2005. i dalej."
+    assert "art_2_ust_1_k_c" in {u["id"] for u in cites.values()}
 
 
 if __name__ == "__main__":
