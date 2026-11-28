@@ -154,6 +154,17 @@
     "kategoria": "training"
   },
   {
+    "id": "legal_mcq_synthetic",
+    "nazwa": "Syntetyczne MCQ prawnicze (A–C)",
+    "opis": "18 636 pytań jednokrotnego wyboru z tekstów 20 ustaw i Konstytucji · każde z przepisem i cytatem · difficulty hard/medium/easy · held-out: KSSiP 2026",
+    "rozmiar": "18 636 pytań",
+    "licencja": "CC-BY-4.0",
+    "link": "https://huggingface.co/datasets/bartoszkobylinski1/polish-legal-mcq-synthetic",
+    "tagi": ["training", "pl", "prawo", "mcq", "syntetyczne"],
+    "status": "publiczne (luki: u.k.s., u.k.s.c., p.p.m. — 0 pytań)",
+    "kategoria": "training"
+  },
+  {
     "id": "saos",
     "nazwa": "Orzeczenia (SAOS)",
     "opis": "baza orzeczeń sądów",

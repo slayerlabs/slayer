@@ -37,6 +37,7 @@ Manifest maszynowy: [`bench/dataset_manifest.json`](bench/dataset_manifest.json)
 | `en_retention` | retencja angielskiego/instrukcji | ARC, MMLU, Belebele-EN | tulu3 (open) | en | general | n/d | chat | clean | 0.10 | EN nie degraduje przy PL tuningu |
 | `replay_base` | anti-forgetting zachowań bazy | (wszystkie, drift) | self-replay-base (własne wyjścia) | pl+en | broad | n/d | chat | clean | 0.16 | KL-do-bazy mały; brak driftu osobowości |
 | `knowledge_pl` | wiedza długiego ogona o Polsce | LLMzSzŁ, PES, PoQuAD | wiki/legal + EntiGraph (po filtrze wierności) | pl | legal-admin/encyc | n/d | qa / cpt | suspect→clean | 0.04 | tylko po filtrze faithfulness; PoQuAD-faithfulness |
+| `legal_mcq_pl` | wiedza prawnicza z przepisu (MCQ A–C) | KSSiP 2026 (held-out) | synthetic-teacher (deepseek-v4-pro) + filtry Basal/Qwen | pl | legal | A/B/C ≈ 1/3 każda; hard/medium/easy 4890/5476/8270 | letter | clean (trigram-Jaccard < 0.5 vs KSSiP/aplikacje; artykuły z KSSiP 2026 wykluczone) | do ustalenia | KSSiP 2026 rośnie (cel) |
 
 > Wagi sumują się ~1.0; korygowane po każdej iteracji wg macierzy (pusta/czerwona kolumna → ↑ waga shardu, który ją chroni).
 
