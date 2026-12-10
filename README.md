@@ -19,4 +19,6 @@ To początek nowej serii eksperymentów. Repozytorium zawiera zasady i formularz
 
 [Standard ewaluacji](docs/evaluation.md) · [Specyfikacja pipeline’u i progi kontroli](docs/eval-pipeline-spec.md) · [Metoda eksperymentalna i przykład decyzji](docs/science.md)
 
+[Historia zmian i uzasadnienia](CHANGELOG.md)
+
 [Poprzedni kod, pomiary i historia projektu](https://github.com/slayerlabs/slayer/tree/8b9f4cdee259a4b5346afdb12b64ad75f24bfb6e)
